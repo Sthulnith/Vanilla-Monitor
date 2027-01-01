@@ -64,3 +64,6 @@ export const BEAN_GRADES = [
   'Grade C - Below Standard',
   'Grade D - Reject',
 ] as const;
+
+// Approved supervisor profile, saved on the phone at login (name for records, offline access)
+export const SUPERVISOR_CACHE_KEY = 'vm_supervisor';

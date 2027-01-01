@@ -4,15 +4,6 @@ import json
 import numpy as np
 from PIL import Image
 
-# Global constants for simulated OCR outputs on test images to support regression testing
-TEST_IMAGE_MOCK_RESPONSES = {
-    "user_rectified_bfs.jpg": {
-        "ph": 0.0,
-        "ec": 0.17,
-        "temperature": 70.3,
-        "humidity": 63.0
-    }
-}
 
 class TFLiteMeterOCR:
     def __init__(self, yolov8_path="yolov8n_integer_quant.tflite", cnn_path="digit_cnn.tflite"):
@@ -34,9 +25,9 @@ class TFLiteMeterOCR:
                 self.has_tflite = True
                 print("Successfully loaded YOLO and CNN TFLite models.")
             else:
-                print("TFLite model files not found. Running in high-fidelity simulated OCR mode.")
+                print("TFLite model files not found. Using fallback MLP OCR.")
         except ImportError:
-            print("tflite_runtime not installed. Running in high-fidelity simulated OCR mode.")
+            print("tflite_runtime not installed. Using fallback MLP OCR.")
 
         # Load fallback MLP weights
         self.mlp_W1 = None
@@ -220,19 +211,12 @@ class TFLiteMeterOCR:
             return {"error": f"Invalid image data: {str(e)}"}
 
         if not self.has_tflite:
-            # Check for simulated outputs first to assist local regression testing
-            if filename and filename in TEST_IMAGE_MOCK_RESPONSES:
-                return {
-                    "success": True,
-                    "data": TEST_IMAGE_MOCK_RESPONSES[filename],
-                    "method": "simulated_tflite_regression"
-                }
-            
             # Execute actual high-fidelity fallback MLP OCR on the image
             try:
                 detected_values = self.run_mlp_ocr(image)
                 return {
-                    "success": True,
+                    # Nothing read counts as a failure, so the client does not treat blanks as a reading
+                    "success": any(v is not None for v in detected_values.values()),
                     "data": detected_values,
                     "method": "fallback_mlp_deep_learning"
                 }
@@ -262,8 +246,9 @@ class TFLiteMeterOCR:
             "humidity": None
         }
         
+        # Digit parsing is not implemented yet: report failure so the client falls back
         return {
-            "success": True,
+            "success": False,
             "data": detected_values,
-            "method": "real_tflite_inference"
+            "method": "real_tflite_inference_not_implemented"
         }

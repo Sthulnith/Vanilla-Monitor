@@ -10,6 +10,7 @@ import React, {
 } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabaseClient';
+import { SUPERVISOR_CACHE_KEY } from '../lib/constants';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -69,7 +70,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (data) {
-      setSupervisor({ email: data.email, full_name: data.full_name, role: data.role });
+      const profile = { email: data.email, full_name: data.full_name, role: data.role };
+      setSupervisor(profile);
+      localStorage.setItem(SUPERVISOR_CACHE_KEY, JSON.stringify(profile));
       return true;
     }
 
@@ -103,6 +106,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           localStorage.removeItem('google_access_token');
           localStorage.removeItem('google_token_expiry');
           localStorage.removeItem('google_user_profile');
+          localStorage.removeItem(SUPERVISOR_CACHE_KEY);
         }
         setSupervisor(null);
         setSession(null);
@@ -122,6 +126,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       localStorage.removeItem('google_access_token');
       localStorage.removeItem('google_token_expiry');
       localStorage.removeItem('google_user_profile');
+      localStorage.removeItem(SUPERVISOR_CACHE_KEY);
     }
     setSupervisor(null);
     setSession(null);

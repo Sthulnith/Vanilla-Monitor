@@ -722,7 +722,7 @@ export async function processMeterImage(
         const blob = await new Promise<Blob | null>(res => rectified.toBlob(res, 'image/jpeg', 0.95));
         if (blob) {
           const formData = new FormData();
-          formData.append('file', blob, 'user_rectified_bfs.jpg');
+          formData.append('file', blob, 'meter.jpg');
           
           const res = await fetch(`${API_BASE_URL}/api/ocr/scan-meter`, {
             method: 'POST',
@@ -730,7 +730,9 @@ export async function processMeterImage(
           });
           if (res.ok) {
             const result = await res.json();
-            if (result.success && result.data) {
+            const d = result.data;
+            const readSomething = d && [d.ph, d.ec, d.temperature, d.humidity].some((v: unknown) => v !== null && v !== undefined);
+            if (result.success && readSomething) {
               parsedPh = result.data.ph;
               parsedEc = result.data.ec;
               parsedTemp = result.data.temperature;
@@ -790,6 +792,10 @@ export async function processMeterImage(
       unitError = 'EC is in µS/cm. Please switch the meter unit to mS/cm.';
     }
 
+    if ([parsedPh, parsedEc, parsedTemp, parsedHumid].every(v => v === null || v === undefined)) {
+      validationError = 'Could not read the meter. Retake the photo or enter the values by hand.';
+    }
+
     // Plausibility Check: pH must be in ~3.5-9.0 range
     let finalPh = parsedPh;
     if (finalPh !== null) {
@@ -806,8 +812,8 @@ export async function processMeterImage(
         ec: parsedEc,
         temperature: parsedTemp,
         humidity: parsedHumid,
-        lightBars: lightBars || 3,
-        moistCells: moistCells || 5
+        lightBars,
+        moistCells
       },
       unitError,
       validationError,

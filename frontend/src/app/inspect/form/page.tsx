@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, Check, Camera, Sparkles, Droplet, Thermometer, Ruler, AlertCircle, Lock, Unlock, XCircle, RefreshCw, AlertTriangle } from 'lucide-react';
 import { getPlant, getPreviousHeight, getSetting, saveSetting, savePlantOffline } from '../../../lib/offline-db';
-import { saveInspectionOfflineService, syncPendingSubmissions } from '../../../lib/syncService';
+import { saveInspectionOfflineService, syncPendingSubmissions, getSupervisorIdentity } from '../../../lib/syncService';
 import { supabase } from '../../../lib/supabaseClient';
 import { processMeterImage, MOCK_OCR_TEMPLATES } from '../../../lib/meterOcr';
 
@@ -23,7 +23,7 @@ export default function InspectFormPage() {
   const [shadeLevel, setShadeLevel] = useState<string>('moderate');
   
   const [soilType, setSoilType] = useState<string>('Acidic');
-  const [soilPh, setSoilPh] = useState<number>(6.2);
+  const [soilPh, setSoilPh] = useState<string>('');
   const [soilEc, setSoilEc] = useState<string>('');
   const [moisture, setMoisture] = useState<string>('');
   const [temperature, setTemperature] = useState<string>('');
@@ -73,7 +73,7 @@ export default function InspectFormPage() {
   const [ocrUnitError, setOcrUnitError] = useState<string | null>(null);
   const [ocrValidationError, setOcrValidationError] = useState<string | null>(null);
 
-  const handlePhChange = (val: number) => {
+  const handlePhChange = (val: string) => {
     setSoilPh(val);
     setReadingSources(prev => ({
       ...prev,
@@ -245,7 +245,7 @@ export default function InspectFormPage() {
     }
     
     if (modalPh !== '') {
-      setSoilPh(Number(modalPh));
+      setSoilPh(modalPh);
       setReadingSources(prev => ({ ...prev, soilPh: 'ocr_confirmed' }));
     }
     if (modalEc !== '') {
@@ -396,16 +396,7 @@ export default function InspectFormPage() {
       setIsFixed(true);
 
       // Commit to local cache and Supabase
-      let supervisorEmail = 'supervisor@sapori.lk';
-      if (typeof window !== 'undefined') {
-        const profileStr = localStorage.getItem('google_user_profile');
-        if (profileStr) {
-          try {
-            const profile = JSON.parse(profileStr);
-            supervisorEmail = profile.email || 'supervisor@sapori.lk';
-          } catch {}
-        }
-      }
+      const { email: supervisorEmail } = await getSupervisorIdentity();
 
       const carried = {
         fertilizer_types: fertilizerType,
@@ -471,7 +462,7 @@ export default function InspectFormPage() {
         sunlight_lux: mapSunlightToLux(sunlightLevel),
         shade_percentage: mapShadeToPercentage(shadeLevel),
         soil_type: soilType,
-        soil_ph: soilPh ? Number(soilPh) : null,
+        soil_ph: soilPh !== '' ? Number(soilPh) : null,
         soil_ec: soilEc ? Number(soilEc) : null,
         moisture: moisture ? Number(moisture) : null,
         temperature: temperature ? Number(temperature) : null,
@@ -709,7 +700,7 @@ export default function InspectFormPage() {
                   type="number"
                   step="0.1"
                   value={soilPh}
-                  onChange={(e) => handlePhChange(Number(e.target.value))}
+                  onChange={(e) => handlePhChange(e.target.value)}
                   className="w-full mt-1 border border-border-light rounded-lg p-2 text-xs font-semibold focus:outline-primary"
                 />
               </div>

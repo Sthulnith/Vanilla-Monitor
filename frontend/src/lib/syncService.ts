@@ -20,6 +20,7 @@ import {
 import { appendToSheets, buildSheetRow } from './sheetsService';
 import { supabase } from './supabaseClient';
 import { getGoogleAccessToken } from './authService';
+import { SUPERVISOR_CACHE_KEY } from './constants';
 
 const mapSunlightToLux = (val: string | null) => {
   switch (val) {
@@ -105,6 +106,39 @@ export async function saveSlotOfflineService(slotData: any): Promise<void> {
 }
 
 /**
+ * Who is recording: the logged-in user, with the full name from the supervisor
+ * allowlist when it was saved at login. Works offline.
+ */
+export async function getSupervisorIdentity(): Promise<{ name: string; email: string }> {
+  let cached: { email?: string; full_name?: string } | null = null;
+  if (typeof window !== 'undefined') {
+    try {
+      cached = JSON.parse(localStorage.getItem(SUPERVISOR_CACHE_KEY) || 'null');
+    } catch {
+      cached = null;
+    }
+  }
+
+  let user = null;
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    user = session?.user ?? null;
+  } catch {
+    user = null;
+  }
+
+  if (user?.email) {
+    const meta = user.user_metadata || {};
+    const name = (cached?.email === user.email && cached.full_name) || meta.full_name || meta.name || user.email;
+    return { name, email: user.email };
+  }
+  if (cached?.email) {
+    return { name: cached.full_name || cached.email, email: cached.email };
+  }
+  return { name: 'Unknown supervisor', email: '' };
+}
+
+/**
  * Saves an inspection submission locally in IndexedDB.
  */
 export async function saveInspectionOfflineService(
@@ -119,19 +153,7 @@ export async function saveInspectionOfflineService(
   const timeStr = now.toTimeString().slice(0, 5).replace(/:/g, '');
   const inspectionId = `${inspData.plant_id}-${dateStr}-${timeStr}`;
 
-  // Get supervisor info
-  let supervisorName = 'Field Supervisor';
-  let supervisorEmail = 'supervisor@sapori.lk';
-  if (typeof window !== 'undefined') {
-    const profileStr = localStorage.getItem('google_user_profile');
-    if (profileStr) {
-      try {
-        const profile = JSON.parse(profileStr);
-        supervisorName = profile.name;
-        supervisorEmail = profile.email;
-      } catch {}
-    }
-  }
+  const { name: supervisorName, email: supervisorEmail } = await getSupervisorIdentity();
 
   const photoBase64 = photoBlob ? await blobToBase64(photoBlob) : null;
   const photoFilename = photoBlob
@@ -171,18 +193,7 @@ export async function saveInspectionOffline(formData: any, photoBlob: Blob | nul
   const timeStr = now.toTimeString().slice(0, 5).replace(/:/g, '');
   const submissionId = `${formData.zone}-${formData.block}-${formData.plant_number}-${dateStr}-${timeStr}`;
 
-  let supervisorName = 'Field Supervisor';
-  let supervisorEmail = 'supervisor@sapori.lk';
-  if (typeof window !== 'undefined') {
-    const profileStr = localStorage.getItem('google_user_profile');
-    if (profileStr) {
-      try {
-        const profile = JSON.parse(profileStr);
-        supervisorName = profile.name;
-        supervisorEmail = profile.email;
-      } catch {}
-    }
-  }
+  const { name: supervisorName, email: supervisorEmail } = await getSupervisorIdentity();
 
   const photoBase64 = photoBlob ? await blobToBase64(photoBlob) : null;
   const photoFilename = photoBlob
