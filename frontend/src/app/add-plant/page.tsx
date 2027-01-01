@@ -6,7 +6,8 @@ import { ArrowLeft, Check, Compass, Download, QrCode } from 'lucide-react';
 import QRCode from 'qrcode';
 import { savePlantOfflineService, saveSlotOfflineService, syncPendingSubmissions } from '../../lib/syncService';
 import { PLANTATION } from '../../lib/plantData';
-import { getSlot, getPlant } from '../../lib/offline-db';
+import { getSlot, getPlant, getPlants } from '../../lib/offline-db';
+import { supabase } from '../../lib/supabaseClient';
 
 
 
@@ -155,21 +156,42 @@ export default function AddPlantPage() {
     try {
       const slotId = plantId; // e.g. "C01-P002"
 
-      // Check if slot already exists and has an active plant
-      const existingSlot = await getSlot(slotId);
+      // Check if slot already exists and has an active plant (this phone, then the database)
+      let existingSlot = await getSlot(slotId);
       let oldPlant: any = null;
-      let nextGen = 1;
       let oldPlantId = null;
+      // Highest generation used at this slot anywhere, so a new ID never reuses one
+      let maxGen = 0;
+      (await getPlants())
+        .filter(p => p.slot_id === slotId)
+        .forEach(p => { maxGen = Math.max(maxGen, p.generation || 1); });
+
+      const isOnline = navigator.onLine && localStorage.getItem('mock_offline') !== 'true';
+      if (isOnline) {
+        try {
+          if (!existingSlot) {
+            const { data } = await supabase.from('slots').select('*').eq('slot_id', slotId).maybeSingle();
+            existingSlot = data;
+          }
+          const { data: remotePlants } = await supabase.from('plants').select('generation').eq('slot_id', slotId);
+          (remotePlants || []).forEach(p => { maxGen = Math.max(maxGen, p.generation || 1); });
+        } catch (e) {
+          console.error('Could not check the slot in the database:', e);
+        }
+      }
 
       if (existingSlot) {
         oldPlantId = existingSlot.active_plant_id || existingSlot.activePlantId;
         if (oldPlantId) {
           oldPlant = await getPlant(oldPlantId);
-          if (oldPlant) {
-            nextGen = (oldPlant.generation || 1) + 1;
+          if (!oldPlant && isOnline) {
+            const { data } = await supabase.from('plants').select('*').eq('plant_id', oldPlantId).maybeSingle();
+            oldPlant = data;
           }
+          if (oldPlant) maxGen = Math.max(maxGen, oldPlant.generation || 1);
         }
       }
+      const nextGen = maxGen + 1;
 
       const newPlantId = `${slotId}-G${nextGen}`;
 

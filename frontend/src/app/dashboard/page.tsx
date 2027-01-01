@@ -25,7 +25,8 @@ import {
   saveMortalityReport,
   saveSubmissionOffline,
   getInspections,
-  getPlant
+  getPlant,
+  getSlot
 } from '../../lib/offline-db';
 import { supabase } from '../../lib/supabaseClient';
 import { PLANTATION } from '../../lib/plantData';
@@ -261,8 +262,10 @@ export default function DashboardPage() {
 
   const handleDeadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const { newUuid, syncPendingSubmissions } = await import('../../lib/syncService');
     const report = {
-      id: `dead-report-${Date.now()}`,
+      id: newUuid(),
+      sync_status: 'pending',
       zone: deadZone,
       block: deadBlock,
       dead_support_trees: deadTreesCount,
@@ -272,6 +275,7 @@ export default function DashboardPage() {
     };
 
     await saveMortalityReport(report);
+    syncPendingSubmissions().catch(err => console.error('Sync failed:', err));
     
     // Close modal, reset form and dispatch event
     setIsDeadModalOpen(false);
@@ -286,29 +290,26 @@ export default function DashboardPage() {
     e.preventDefault();
     if (!photoFile) return;
 
-    // Create a mini submission record containing only the photo and identifiers
-    const plantId = `${photoZone}${photoBlock.padStart(2, '0')}-P${String(photoPlantNum).padStart(3, '0')}`;
-    
+    // Photo-only record: no readings, so nothing invented gets saved
+    const slotId = `${photoZone}${photoBlock.padStart(2, '0')}-P${String(photoPlantNum).padStart(3, '0')}`;
+    // Attach to the slot's current plant when this phone knows it; sync resolves it otherwise
+    const slot = await getSlot(slotId);
+    const plantId = slot?.active_plant_id || slot?.activePlantId || slotId;
+
     const partialSubmission = {
       zone: photoZone,
       block: photoBlock,
       plant_number: photoPlantNum,
       plant_id: plantId,
-      // Minimal defaults for required columns
-      watering_status: 'Keep moist',
-      sunlight_level: 'bright_indirect',
-      shade_level: 'moderate',
-      soil_pH: 6.2,
-      vine_height_cm: 100,
-      foliage_color: 'Green',
-      planting_arrangement: 'Square',
+      slot_id: slotId,
       field_notes: `Quick Photo: ${photoNotes}`,
     };
 
     // Save offline using the syncService helper structure
     // Since we want to use syncService but it's client-only, let's load it dynamically or import it
-    const { saveInspectionOffline } = await import('../../lib/syncService');
+    const { saveInspectionOffline, syncPendingSubmissions } = await import('../../lib/syncService');
     await saveInspectionOffline(partialSubmission, photoFile);
+    syncPendingSubmissions().catch(err => console.error('Sync failed:', err));
 
     setIsQuickPhotoOpen(false);
     setPhotoNotes('');

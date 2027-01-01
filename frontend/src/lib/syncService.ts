@@ -15,12 +15,53 @@ import {
   getPendingSlots,
   markSlotAsSynced,
   saveSlotOffline as saveLocalSlot,
-  getSlot
+  getSlot,
+  saveMortalityReport,
+  deleteMortalityReport,
+  recordSyncFailure
 } from './offline-db';
 import { appendToSheets, buildSheetRow } from './sheetsService';
 import { supabase } from './supabaseClient';
 import { getGoogleAccessToken } from './authService';
 import { SUPERVISOR_CACHE_KEY } from './constants';
+
+const randomSuffix = () => Math.random().toString(36).slice(2, 6);
+
+/** UUID v4, also where crypto.randomUUID is missing */
+export function newUuid(): string {
+  const c = globalThis.crypto;
+  if (typeof c.randomUUID === 'function') return c.randomUUID();
+  const b = c.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x: number) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** Reads every row of a table, past Supabase's 1,000-row response limit */
+async function selectAllRows<T>(table: string, orderBy: string): Promise<T[]> {
+  const page = 1000;
+  const rows: T[] = [];
+  for (let from = 0; ; from += page) {
+    const { data, error } = await supabase.from(table).select('*').order(orderBy).range(from, from + page - 1);
+    if (error) throw new Error(error.message);
+    rows.push(...((data || []) as T[]));
+    if (!data || data.length < page) return rows;
+  }
+}
+
+/**
+ * Quick Photos store the slot ID (e.g. A01-P001); plants are per generation (A01-P001-G1).
+ * Returns the plant to attach a record to, or null if none is registered.
+ */
+async function resolvePlantId(id: string): Promise<string | null> {
+  const { data: plant } = await supabase.from('plants').select('plant_id').eq('plant_id', id).maybeSingle();
+  if (plant) return plant.plant_id;
+  const { data: slot } = await supabase.from('slots').select('active_plant_id').eq('slot_id', id).maybeSingle();
+  if (slot?.active_plant_id) return slot.active_plant_id;
+  const localSlot = await getSlot(id);
+  return localSlot?.active_plant_id || localSlot?.activePlantId || null;
+}
 
 const mapSunlightToLux = (val: string | null) => {
   switch (val) {
@@ -150,19 +191,19 @@ export async function saveInspectionOfflineService(
   
   // Format inspection unique ID
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const timeStr = now.toTimeString().slice(0, 5).replace(/:/g, '');
-  const inspectionId = `${inspData.plant_id}-${dateStr}-${timeStr}`;
+  const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, '');
+  const inspectionId = `${inspData.plant_id}-${dateStr}-${timeStr}-${randomSuffix()}`;
 
   const { name: supervisorName, email: supervisorEmail } = await getSupervisorIdentity();
 
   const photoBase64 = photoBlob ? await blobToBase64(photoBlob) : null;
   const photoFilename = photoBlob
-    ? `Inspection_${inspData.plant_id}_${now.toISOString().slice(0, 10)}.jpg`
+    ? `Inspection_${inspectionId}.jpg`
     : null;
 
   const meterPhotoBase64 = meterPhotoBlob ? await blobToBase64(meterPhotoBlob) : null;
   const meterPhotoFilename = meterPhotoBlob
-    ? `Meter_${inspData.plant_id}_${now.toISOString().slice(0, 10)}_${timeStr}.jpg`
+    ? `Meter_${inspectionId}.jpg`
     : null;
 
   const inspection = {
@@ -190,14 +231,14 @@ export async function saveInspectionOfflineService(
 export async function saveInspectionOffline(formData: any, photoBlob: Blob | null): Promise<string> {
   const now = new Date();
   const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
-  const timeStr = now.toTimeString().slice(0, 5).replace(/:/g, '');
-  const submissionId = `${formData.zone}-${formData.block}-${formData.plant_number}-${dateStr}-${timeStr}`;
+  const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, '');
+  const submissionId = `${formData.zone}-${formData.block}-${formData.plant_number}-${dateStr}-${timeStr}-${randomSuffix()}`;
 
   const { name: supervisorName, email: supervisorEmail } = await getSupervisorIdentity();
 
   const photoBase64 = photoBlob ? await blobToBase64(photoBlob) : null;
   const photoFilename = photoBlob
-    ? `Plant_${formData.zone}_${formData.block}_${formData.plant_number}_${now.toISOString().slice(0, 10)}.jpg`
+    ? `Plant_${submissionId}.jpg`
     : null;
 
   const submission = {
@@ -237,6 +278,22 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
   let synced = 0;
   let failed = 0;
 
+  // Google Sheets is a secondary copy: run it only after the Supabase save, never let it block sync
+  let sheetsToken = token;
+  const exportToSheets = async (row: Parameters<typeof buildSheetRow>[0]) => {
+    if (!sheetsToken || !sheetId) return;
+    try {
+      await appendToSheets(sheetsToken, sheetId, buildSheetRow(row, null));
+    } catch (err) {
+      console.error('Google Sheets export failed (record is saved in Supabase):', err);
+      if (err instanceof Error && err.message === 'UNAUTHORIZED') {
+        sheetsToken = null;
+        localStorage.removeItem('google_access_token');
+        window.dispatchEvent(new Event('auth-status-change'));
+      }
+    }
+  };
+
   // 0. Sync Pending Slots → Supabase directly
   try {
     const pendingSlots = await getPendingSlots();
@@ -271,6 +328,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
         synced++;
       } catch (err) {
         console.error(`Sync failed for slot ${slot.slot_id}:`, err);
+        await recordSyncFailure('slots', slot.slot_id, err);
         failed++;
       }
     }
@@ -285,6 +343,10 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
       try {
         const payload = { ...plant };
         delete payload.sync_status;
+        // Phone-only sync bookkeeping, not database columns
+        delete payload.sync_attempts;
+        delete payload.last_sync_error;
+        delete payload.last_sync_attempt_at;
 
         const { error } = await supabase
           .from('plants')
@@ -298,6 +360,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
         synced++;
       } catch (err) {
         console.error(`Sync failed for plant ${plant.plant_id}:`, err);
+        await recordSyncFailure('plants', plant.plant_id, err);
         failed++;
       }
     }
@@ -349,7 +412,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
               });
               
             if (uploadError) {
-              console.error('Error uploading photo to Supabase Storage:', uploadError);
+              throw new Error(`Photo upload failed: ${uploadError.message}`);
             } else {
               const { data: publicUrlData } = supabase.storage
                 .from('inspection-photos')
@@ -357,7 +420,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
               supabasePhotoUrl = publicUrlData.publicUrl;
             }
           } catch (photoErr: any) {
-            console.error('Failed to upload photo for inspection:', photoErr);
+            throw new Error(photoErr?.message || 'Photo upload failed');
           }
         }
 
@@ -377,7 +440,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
               });
               
             if (uploadError) {
-              console.error('Error uploading meter photo to Supabase Storage:', uploadError);
+              throw new Error(`Meter photo upload failed: ${uploadError.message}`);
             } else {
               const { data: publicUrlData } = supabase.storage
                 .from('inspection-photos')
@@ -385,7 +448,7 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
               supabaseMeterPhotoUrl = publicUrlData.publicUrl;
             }
           } catch (photoErr: any) {
-            console.error('Failed to upload meter photo for inspection:', photoErr);
+            throw new Error(photoErr?.message || 'Meter photo upload failed');
           }
         }
 
@@ -426,11 +489,6 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
           photo_filename: inspection.photo_filename || '',
           photo_drive_url: supabasePhotoUrl || ''
         };
-
-        if (token) {
-          const rowData = buildSheetRow(unifiedSubmission, null);
-          await appendToSheets(token, sheetId, rowData);
-        }
 
         // Insert into Supabase inspections table directly
         const payload = {
@@ -473,10 +531,12 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
           throw new Error(error.message);
         }
 
+        await exportToSheets(unifiedSubmission);
         await markInspectionAsSynced(inspection.id, supabasePhotoUrl || undefined, supabaseMeterPhotoUrl || undefined);
         synced++;
       } catch (err) {
         console.error(`Sync failed for inspection ${inspection.id}:`, err);
+        await recordSyncFailure('inspections', inspection.id, err);
         failed++;
       }
     }
@@ -505,18 +565,16 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
                 upsert: true
               });
               
-            if (!uploadError) {
-              const { data: publicUrlData } = supabase.storage
-                .from('inspection-photos')
-                .getPublicUrl(filePath);
-              supabasePhotoUrl = publicUrlData.publicUrl;
+            if (uploadError) {
+              throw new Error(`Photo upload failed: ${uploadError.message}`);
             }
-          } catch {}
-        }
-
-        if (token) {
-          const rowData = buildSheetRow(submission, null);
-          await appendToSheets(token, sheetId, rowData);
+            const { data: publicUrlData } = supabase.storage
+              .from('inspection-photos')
+              .getPublicUrl(filePath);
+            supabasePhotoUrl = publicUrlData.publicUrl;
+          } catch (photoErr) {
+            throw photoErr instanceof Error ? photoErr : new Error('Photo upload failed');
+          }
         }
 
         // Upsert legacy submission as an inspection record in Supabase
@@ -524,29 +582,16 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
         const derivedPlantId = submission.plant_id ||
           `${submission.zone}${String(submission.block).padStart(2, '0')}-P${String(submission.plant_number || '001').padStart(3, '0')}`;
 
-        // Verify the plant exists in Supabase before inserting (prevents FK constraint violations)
-        const { data: plantCheck, error: plantCheckError } = await supabase
-          .from('plants')
-          .select('plant_id')
-          .eq('plant_id', derivedPlantId)
-          .maybeSingle();
-
-        if (plantCheckError) {
-          console.warn(`Could not verify plant ${derivedPlantId} in Supabase:`, plantCheckError.message);
-        }
-
-        if (!plantCheck) {
-          // Plant doesn't exist in Supabase yet — skip DB insert but mark as synced
-          // so it doesn't keep retrying. Google Sheets was already appended above.
-          console.warn(`Skipping Supabase insert for legacy submission ${submission.id}: plant "${derivedPlantId}" not found in plants table.`);
-          await markAsSyncedInDB(submission.id, supabasePhotoUrl || undefined);
-          synced++;
-          continue;
+        // Attach to the registered plant; Quick Photos carry the slot ID
+        const plantId = await resolvePlantId(derivedPlantId);
+        if (!plantId) {
+          // Keep it on the phone (pending) rather than dropping it
+          throw new Error(`Plant "${derivedPlantId}" is not registered`);
         }
 
         const payload = {
           id: submission.id,
-          plant_id: derivedPlantId,
+          plant_id: plantId,
           inspection_date: submission.submitted_at || new Date().toISOString(),
           supervisor_name: submission.supervisor_name || null,
           supervisor_email: submission.supervisor_email || null,
@@ -578,16 +623,13 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
           throw new Error(error.message);
         }
 
+        await exportToSheets(submission);
         await markAsSyncedInDB(submission.id, supabasePhotoUrl || undefined);
         synced++;
       } catch (err: any) {
         console.error(`Sync failed for legacy submission ${submission.id}:`, err);
+        await recordSyncFailure('submissions', submission.id, err);
         failed++;
-        if (err.message === 'UNAUTHORIZED') {
-          localStorage.removeItem('google_access_token');
-          window.dispatchEvent(new Event('auth-status-change'));
-          break;
-        }
       }
     }
   } catch (err) {
@@ -598,21 +640,37 @@ export async function syncPendingSubmissions(): Promise<{ synced: number; failed
   try {
     const mortalityReports = await getMortalityReports();
     for (const report of mortalityReports) {
+      if (report.sync_status === 'synced') continue;
       try {
-        const payload = {
-          id: report.id,
-          zone: report.zone,
-          block: report.block,
-          dead_support_trees: Number(report.dead_support_trees || 0),
-          dead_vines: Number(report.dead_vines || 0),
-          notes: report.notes || null,
-          reported_at: report.reportedAt || report.reported_at || new Date().toISOString()
-        };
-        
-        await supabase
+        const upsertReport = (id: string) => supabase
           .from('mortality_reports')
-          .upsert(payload, { onConflict: 'id' });
-      } catch {}
+          .upsert({
+            id,
+            zone: report.zone,
+            block: report.block,
+            dead_support_trees: Number(report.dead_support_trees || 0),
+            dead_vines: Number(report.dead_vines || 0),
+            notes: report.notes || null,
+            reported_at: report.reportedAt || report.reported_at || new Date().toISOString()
+          }, { onConflict: 'id' });
+
+        let id = report.id;
+        let { error } = await upsertReport(id);
+        if (error?.code === '22P02') {
+          // Older reports used non-UUID ids, which the database never accepted: give them one
+          id = newUuid();
+          ({ error } = await upsertReport(id));
+        }
+        if (error) throw new Error(error.message);
+
+        await saveMortalityReport({ ...report, id, sync_status: 'synced' });
+        if (id !== report.id) await deleteMortalityReport(report.id);
+        synced++;
+      } catch (err) {
+        console.error(`Sync failed for mortality report ${report.id}:`, err);
+        await recordSyncFailure('mortality_reports', report.id, err);
+        failed++;
+      }
     }
   } catch (err) {
     console.error('Error syncing mortality reports:', err);
@@ -716,13 +774,7 @@ export async function pullPlantsFromSupabase(): Promise<{ slotsCount: number; pl
 
   try {
     // 0. Fetch slots
-    const { data: slotsData, error: slotsError } = await supabase
-      .from('slots')
-      .select('*');
-
-    if (slotsError) {
-      throw new Error(slotsError.message);
-    }
+    const slotsData = await selectAllRows<{ slot_id: string; [key: string]: unknown }>('slots', 'slot_id');
 
     if (slotsData && slotsData.length > 0) {
       for (const slot of slotsData) {
@@ -739,13 +791,7 @@ export async function pullPlantsFromSupabase(): Promise<{ slotsCount: number; pl
     }
 
     // 1. Fetch plants
-    const { data: plantsData, error: plantsError } = await supabase
-      .from('plants')
-      .select('*');
-
-    if (plantsError) {
-      throw new Error(plantsError.message);
-    }
+    const plantsData = await selectAllRows<{ plant_id: string; [key: string]: unknown }>('plants', 'plant_id');
 
     if (plantsData && plantsData.length > 0) {
       for (const plant of plantsData) {
