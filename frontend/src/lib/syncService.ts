@@ -27,6 +27,10 @@ import { SUPERVISOR_CACHE_KEY } from './constants';
 
 const randomSuffix = () => Math.random().toString(36).slice(2, 6);
 
+/** YYYY-MM-DD in the phone's time zone (toISOString would give the UTC date) */
+const localDateStr = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
 /** UUID v4, also where crypto.randomUUID is missing */
 export function newUuid(): string {
   const c = globalThis.crypto;
@@ -190,7 +194,7 @@ export async function saveInspectionOfflineService(
   const now = new Date();
   
   // Format inspection unique ID
-  const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const dateStr = localDateStr(now).replace(/-/g, '');
   const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, '');
   const inspectionId = `${inspData.plant_id}-${dateStr}-${timeStr}-${randomSuffix()}`;
 
@@ -211,7 +215,7 @@ export async function saveInspectionOfflineService(
     id: inspectionId,
     sync_status: 'pending',
     sync_attempts: 0,
-    inspection_date: now.toISOString().slice(0, 10),
+    inspection_date: localDateStr(now),
     created_at: now.toISOString(),
     supervisor_name: supervisorName,
     supervisor_email: supervisorEmail,
@@ -230,7 +234,7 @@ export async function saveInspectionOfflineService(
  */
 export async function saveInspectionOffline(formData: any, photoBlob: Blob | null): Promise<string> {
   const now = new Date();
-  const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const dateStr = localDateStr(now).replace(/-/g, '');
   const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, '');
   const submissionId = `${formData.zone}-${formData.block}-${formData.plant_number}-${dateStr}-${timeStr}-${randomSuffix()}`;
 

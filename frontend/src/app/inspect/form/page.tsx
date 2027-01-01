@@ -343,7 +343,11 @@ export default function InspectFormPage() {
               .select('*')
               .eq('id', 'default')
               .maybeSingle();
-            if (!error && data) {
+            // Only take the server copy if it's newer: local changes may not be synced yet
+            const local = await getSetting('carried_fertilizer');
+            const remoteTime = data?.updated_at ? new Date(data.updated_at).getTime() : 0;
+            const localTime = local?.updated_at ? new Date(local.updated_at).getTime() : 0;
+            if (!error && data && (!local || remoteTime > localTime)) {
               await saveSetting('carried_fertilizer', {
                 fertilizer_types: data.fertilizer_types || [],
                 fertilizer_description: data.fertilizer_description || '',
