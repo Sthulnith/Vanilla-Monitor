@@ -137,8 +137,9 @@ export async function getPendingCount(): Promise<number> {
   const pendingPlants = await getPendingPlants();
   const pendingInspections = await getPendingInspections();
   const pendingSlots = await getPendingSlots();
-  
-  return pendingSubmissions.length + pendingPlants.length + pendingInspections.length + pendingSlots.length;
+  const pendingMortality = (await getMortalityReports()).filter(r => r.sync_status !== 'synced');
+
+  return pendingSubmissions.length + pendingPlants.length + pendingInspections.length + pendingSlots.length + pendingMortality.length;
 }
 
 export async function markAsSyncedInDB(id: string, photoUrl?: string): Promise<void> {
@@ -391,6 +392,12 @@ export async function saveMortalityReport(report: any): Promise<void> {
   await db.put('mortality_reports', report);
 }
 
+export async function deleteMortalityReport(id: string): Promise<void> {
+  const db = await getDB();
+  if (!db) return;
+  await db.delete('mortality_reports', id);
+}
+
 export async function getMortalityReports(): Promise<any[]> {
   const db = await getDB();
   if (!db) return [];
@@ -466,4 +473,20 @@ export async function clearAllTables(): Promise<void> {
     tx.objectStore('slots').clear(),
     tx.done
   ]);
+}
+
+// Keeps a failed record pending and notes why, so the user can see it keeps failing
+export async function recordSyncFailure(
+  storeName: 'slots' | 'plants' | 'inspections' | 'submissions' | 'mortality_reports',
+  key: string,
+  err: unknown
+): Promise<void> {
+  const db = await getDB();
+  if (!db) return;
+  const rec = await db.get(storeName, key);
+  if (!rec) return;
+  rec.sync_attempts = (rec.sync_attempts || 0) + 1;
+  rec.last_sync_error = err instanceof Error ? err.message : String(err);
+  rec.last_sync_attempt_at = new Date().toISOString();
+  await db.put(storeName, rec);
 }

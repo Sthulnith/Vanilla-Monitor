@@ -506,6 +506,11 @@ function HistoryContent() {
                   >
                     {sub.sync_status || 'pending'}
                   </span>
+                  {sub.sync_status !== 'synced' && sub.sync_attempts > 0 && (
+                    <span className="inline-block text-[8px] font-bold px-1.5 py-0.5 rounded-full mt-1 uppercase bg-red-100 text-red-700">
+                      Failed ×{sub.sync_attempts}
+                    </span>
+                  )}
                   <ChevronRight className="h-4 w-4 text-text-secondary mt-1 opacity-50" />
                 </div>
               </button>
@@ -679,6 +684,11 @@ function HistoryContent() {
                         {selectedSub.sync_status}
                       </span>
                     </div>
+                    {selectedSub.sync_status !== 'synced' && selectedSub.last_sync_error && (
+                      <div className="text-red-700">
+                        Sync failed {selectedSub.sync_attempts}×: {selectedSub.last_sync_error}
+                      </div>
+                    )}
                   </div>
                 </div>
 

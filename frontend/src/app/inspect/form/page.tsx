@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, Check, Camera, Sparkles, Droplet, Thermometer, Ruler, AlertCircle, Lock, Unlock, XCircle, RefreshCw, AlertTriangle } from 'lucide-react';
 import { getPlant, getPreviousHeight, getSetting, saveSetting, savePlantOffline } from '../../../lib/offline-db';
-import { saveInspectionOfflineService, syncPendingSubmissions } from '../../../lib/syncService';
+import { saveInspectionOfflineService, syncPendingSubmissions, getSupervisorIdentity } from '../../../lib/syncService';
 import { supabase } from '../../../lib/supabaseClient';
-import { processMeterImage, MOCK_OCR_TEMPLATES } from '../../../lib/meterOcr';
+import { scanMeterPhoto, type MeterScanResult } from '../../../lib/meterOcr';
+import MeterCamera from '../../../components/MeterCamera';
 
 export default function InspectFormPage() {
   const router = useRouter();
@@ -23,7 +24,7 @@ export default function InspectFormPage() {
   const [shadeLevel, setShadeLevel] = useState<string>('moderate');
   
   const [soilType, setSoilType] = useState<string>('Acidic');
-  const [soilPh, setSoilPh] = useState<number>(6.2);
+  const [soilPh, setSoilPh] = useState<string>('');
   const [soilEc, setSoilEc] = useState<string>('');
   const [moisture, setMoisture] = useState<string>('');
   const [temperature, setTemperature] = useState<string>('');
@@ -56,10 +57,14 @@ export default function InspectFormPage() {
   });
   const [ocrModalOpen, setOcrModalOpen] = useState(false);
   const [activeStep, setActiveStep] = useState<'capture' | 'confirm'>('capture');
-  const [selectedTemplate, setSelectedTemplate] = useState<string>('perfect');
   const [isOcrAnalyzing, setIsOcrAnalyzing] = useState(false);
   const [ocrPreviewUrl, setOcrPreviewUrl] = useState<string | null>(null);
-  const [ocrBinarizedUrl, setOcrBinarizedUrl] = useState<string | null>(null);
+  const [ocrOverlayUrl, setOcrOverlayUrl] = useState<string | null>(null);
+  const [ocrScreenFound, setOcrScreenFound] = useState(true);
+  const [ocrMessage, setOcrMessage] = useState<string | null>(null);
+  const [ocrConfident, setOcrConfident] = useState<MeterScanResult['confident'] | null>(null);
+  const [liveCameraError, setLiveCameraError] = useState<string | null>(null);
+  const handleLiveCameraUnavailable = useCallback((reason: string) => setLiveCameraError(reason), []);
   const [meterPhotoFile, setMeterPhotoFile] = useState<File | null>(null);
 
   // OCR Confirm Form States (prefilled from scan)
@@ -73,7 +78,7 @@ export default function InspectFormPage() {
   const [ocrUnitError, setOcrUnitError] = useState<string | null>(null);
   const [ocrValidationError, setOcrValidationError] = useState<string | null>(null);
 
-  const handlePhChange = (val: number) => {
+  const handlePhChange = (val: string) => {
     setSoilPh(val);
     setReadingSources(prev => ({
       ...prev,
@@ -124,74 +129,62 @@ export default function InspectFormPage() {
   const startScanner = () => {
     setOcrModalOpen(true);
     setActiveStep('capture');
-    setSelectedTemplate('custom');
-    setOcrPreviewUrl(null);
-    setOcrBinarizedUrl(null);
+    setOcrPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setOcrOverlayUrl(null);
+    setOcrMessage(null);
     setOcrUnitError(null);
     setOcrValidationError(null);
     setMeterPhotoFile(null);
   };
 
-  const handleOcrFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleOcrFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    
-    setMeterPhotoFile(file);
-    setIsOcrAnalyzing(true);
-    const preview = URL.createObjectURL(file);
-    setOcrPreviewUrl(preview);
-    
-    const img = new Image();
-    img.src = preview;
-    img.onload = async () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth || img.width;
-      canvas.height = img.naturalHeight || img.height;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(img, 0, 0);
-      }
-      
-      setTimeout(async () => {
-        const res = await processMeterImage(canvas);
-        setOcrBinarizedUrl(res.binarizedDataUrl);
-        setModalPh(res.data.ph !== null ? String(res.data.ph) : '');
-        setModalEc(res.data.ec !== null ? String(res.data.ec) : '');
-        setModalTemp(res.data.temperature !== null ? String(res.data.temperature) : '');
-        setModalHumid(res.data.humidity !== null ? String(res.data.humidity) : '');
-        setModalLight(res.data.lightBars !== null ? String(res.data.lightBars) : '');
-        setModalMoist(res.data.moistCells !== null ? String(res.data.moistCells) : '');
-        
-        setOcrUnitError(res.unitError);
-        setOcrValidationError(res.validationError);
-        setIsOcrAnalyzing(false);
-        setActiveStep('confirm');
-      }, 1200);
-    };
+    e.target.value = ''; // so "Retake" can pick the same file again
+    if (file) scanMeterFile(file);
   };
 
-  const handleTemplateScan = async () => {
+  const scanMeterFile = async (file: File) => {
+    setMeterPhotoFile(file);
+    setOcrPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
     setIsOcrAnalyzing(true);
-    setTimeout(async () => {
-      const dummyCanvas = document.createElement('canvas');
-      dummyCanvas.width = 300;
-      dummyCanvas.height = 150;
-      const res = await processMeterImage(dummyCanvas, selectedTemplate as any);
-      
-      setOcrPreviewUrl(null);
-      setOcrBinarizedUrl(res.binarizedDataUrl);
-      setModalPh(res.data.ph !== null ? String(res.data.ph) : '');
-      setModalEc(res.data.ec !== null ? String(res.data.ec) : '');
-      setModalTemp(res.data.temperature !== null ? String(res.data.temperature) : '');
-      setModalHumid(res.data.humidity !== null ? String(res.data.humidity) : '');
-      setModalLight(res.data.lightBars !== null ? String(res.data.lightBars) : '');
-      setModalMoist(res.data.moistCells !== null ? String(res.data.moistCells) : '');
-      
-      setOcrUnitError(res.unitError);
-      setOcrValidationError(res.validationError);
+    try {
+      const res = await scanMeterPhoto(file);
+      const v = res.values;
+      setOcrScreenFound(res.found);
+      setOcrMessage(res.message);
+      setOcrOverlayUrl(res.overlayDataUrl);
+      setOcrConfident(res.confident);
+      setModalPh(v.ph !== null ? v.ph.toFixed(1) : '');
+      setModalEc(v.ec !== null ? (res.units.ec === 'uS' ? String(v.ec) : v.ec.toFixed(2)) : '');
+      setModalTemp(v.temperature !== null ? v.temperature.toFixed(1) : '');
+      setModalHumid(v.humidity !== null ? String(v.humidity) : '');
+      setModalLight(v.lightBars !== null ? String(v.lightBars) : '');
+      setModalMoist(v.moistureDrops !== null ? String(v.moistureDrops) : '');
+      const unitErrors = [
+        res.units.temperature === 'F' && 'Temperature is in °F. Please click unit toggle on the meter to switch to °C.',
+        res.units.ec === 'uS' && 'EC is in µS/cm. Please switch the meter unit to mS/cm.',
+      ].filter(Boolean);
+      setOcrUnitError(unitErrors.length ? unitErrors.join(' ') : null);
+      setOcrValidationError(null);
+    } catch (err) {
+      console.error('Meter scan failed:', err);
+      setOcrScreenFound(false);
+      setOcrMessage('Could not process this photo. Please retake it or enter the readings manually.');
+      setOcrOverlayUrl(null);
+      setOcrConfident(null);
+      [setModalPh, setModalEc, setModalTemp, setModalHumid, setModalLight, setModalMoist].forEach((set) => set(''));
+      setOcrUnitError(null);
+      setOcrValidationError(null);
+    } finally {
       setIsOcrAnalyzing(false);
       setActiveStep('confirm');
-    }, 1200);
+    }
   };
 
   const getDynamicErrors = () => {
@@ -245,7 +238,7 @@ export default function InspectFormPage() {
     }
     
     if (modalPh !== '') {
-      setSoilPh(Number(modalPh));
+      setSoilPh(modalPh);
       setReadingSources(prev => ({ ...prev, soilPh: 'ocr_confirmed' }));
     }
     if (modalEc !== '') {
@@ -343,7 +336,11 @@ export default function InspectFormPage() {
               .select('*')
               .eq('id', 'default')
               .maybeSingle();
-            if (!error && data) {
+            // Only take the server copy if it's newer: local changes may not be synced yet
+            const local = await getSetting('carried_fertilizer');
+            const remoteTime = data?.updated_at ? new Date(data.updated_at).getTime() : 0;
+            const localTime = local?.updated_at ? new Date(local.updated_at).getTime() : 0;
+            if (!error && data && (!local || remoteTime > localTime)) {
               await saveSetting('carried_fertilizer', {
                 fertilizer_types: data.fertilizer_types || [],
                 fertilizer_description: data.fertilizer_description || '',
@@ -396,16 +393,7 @@ export default function InspectFormPage() {
       setIsFixed(true);
 
       // Commit to local cache and Supabase
-      let supervisorEmail = 'supervisor@sapori.lk';
-      if (typeof window !== 'undefined') {
-        const profileStr = localStorage.getItem('google_user_profile');
-        if (profileStr) {
-          try {
-            const profile = JSON.parse(profileStr);
-            supervisorEmail = profile.email || 'supervisor@sapori.lk';
-          } catch {}
-        }
-      }
+      const { email: supervisorEmail } = await getSupervisorIdentity();
 
       const carried = {
         fertilizer_types: fertilizerType,
@@ -471,7 +459,7 @@ export default function InspectFormPage() {
         sunlight_lux: mapSunlightToLux(sunlightLevel),
         shade_percentage: mapShadeToPercentage(shadeLevel),
         soil_type: soilType,
-        soil_ph: soilPh ? Number(soilPh) : null,
+        soil_ph: soilPh !== '' ? Number(soilPh) : null,
         soil_ec: soilEc ? Number(soilEc) : null,
         moisture: moisture ? Number(moisture) : null,
         temperature: temperature ? Number(temperature) : null,
@@ -493,9 +481,9 @@ export default function InspectFormPage() {
       syncPendingSubmissions().catch(err => console.error('Sync failed:', err));
 
       router.push(`/inspect/success?id=${inspectionId}`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      alert('Failed to log inspection: ' + err.message);
+      alert('Failed to log inspection: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setLoading(false);
     }
@@ -709,7 +697,7 @@ export default function InspectFormPage() {
                   type="number"
                   step="0.1"
                   value={soilPh}
-                  onChange={(e) => handlePhChange(Number(e.target.value))}
+                  onChange={(e) => handlePhChange(e.target.value)}
                   className="w-full mt-1 border border-border-light rounded-lg p-2 text-xs font-semibold focus:outline-primary"
                 />
               </div>
@@ -1084,62 +1072,65 @@ export default function InspectFormPage() {
                   </div>
                 </div>
               ) : activeStep === 'capture' ? (
-                /* Capture / Select Template Step */
+                /* Capture step: live camera with a frame showing where the meter's screen goes */
                 <div className="space-y-4">
                   <div className="space-y-1.5 text-center">
-                    <p className="text-xs font-bold text-secondary">Select Meter Test Image or Camera Capture</p>
+                    <p className="text-xs font-bold text-secondary">Photograph the Meter Screen</p>
                     <p className="text-[10px] text-text-secondary leading-relaxed">
-                      Capture a crisp, frame-filling, square-on shot of the LCD display under bright lighting.
+                      Line the green screen up with the frame, then capture.
                     </p>
                   </div>
 
-                  {/* Camera guides preview */}
-                  <div className="relative border-2 border-dashed border-border-light rounded-2xl bg-surface p-4 flex flex-col items-center justify-center min-h-[140px] text-center overflow-hidden">
-                    <div className="absolute inset-0 bg-primary/2 opacity-[0.02]" />
-                    {/* Visual box guides */}
-                    <div className="absolute border border-primary/40 rounded-lg w-5/6 h-5/6 pointer-events-none flex flex-col justify-between p-2">
-                      <div className="flex justify-between">
-                        <div className="border-t-2 border-l-2 border-primary h-3 w-3" />
-                        <div className="border-t-2 border-r-2 border-primary h-3 w-3" />
+                  {liveCameraError ? (
+                    <div className="rounded-2xl border-2 border-dashed border-border-light bg-surface p-4 text-center space-y-2">
+                      <div className="mx-auto w-24 rounded-md border-2 border-emerald-500 bg-emerald-100" style={{ aspectRatio: '300 / 380' }}>
+                        <p className="pt-1 text-[8px] font-bold text-emerald-800">☀ LIGHT ▲</p>
                       </div>
-                      <span className="text-[9px] font-bold text-primary/45 uppercase select-none tracking-widest">Align Meter Screen Here</span>
-                      <div className="flex justify-between">
-                        <div className="border-b-2 border-l-2 border-primary h-3 w-3" />
-                        <div className="border-b-2 border-r-2 border-primary h-3 w-3" />
-                      </div>
+                      <p className="text-[10px] text-text-secondary">
+                        Live camera unavailable ({liveCameraError}). Use your phone camera below and keep the meter upright like
+                        the picture above.
+                      </p>
                     </div>
-                    <Camera className="h-10 w-10 text-text-secondary opacity-30 mb-2" />
-                    <span className="text-[10px] font-bold text-text-secondary">Align LCD within the box frame</span>
-                  </div>
+                  ) : (
+                    <MeterCamera onCapture={scanMeterFile} onUnavailable={handleLiveCameraUnavailable} />
+                  )}
 
-                  <div className="bg-orange-50 border border-orange-200 rounded-xl p-2.5 text-left text-orange-700 text-[10px] space-y-1">
-                    <p className="font-bold flex items-center gap-1">⚠️ Capture Guide & Safety Fallback</p>
-                    <ul className="list-disc pl-3.5 space-y-0.5 font-semibold text-orange-600/90">
-                      <li>The screen must be square-on, flat, and fully fill the guide box.</li>
-                      <li>Implausible readings (like pH outside 3.5–9.0 range) will be rejected to prevent bad data.</li>
-                      <li>Any unreadable digit cells can be easily filled in manually afterward.</li>
-                    </ul>
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-left text-emerald-800 text-[10px] space-y-1">
+                    <p className="font-bold">How to position the meter</p>
+                    <ol className="list-decimal pl-3.5 space-y-0.5 font-semibold text-emerald-700/90">
+                      <li>Press ⏻ so the green backlight is on.</li>
+                      <li>Hold the meter upright: ☀ LIGHT at the top, ⏻ / CAL buttons at the bottom.</li>
+                      <li>Hold the phone flat over the screen, about 15–25 cm away, so the whole green screen fills the frame.</li>
+                      <li>Avoid glare: shade the screen from direct sun and from reflections.</li>
+                      <li>Hold still and let the camera focus before capturing.</li>
+                    </ol>
                   </div>
+                  <p className="text-[10px] text-text-secondary text-center">
+                    Anything the scan can&apos;t read clearly is left blank for you to fill in. Implausible readings (pH outside
+                    3.5–9.0) are rejected.
+                  </p>
 
-                  {/* Actions for Capture */}
-                  <div className="space-y-2 pt-2">
-                    <div className="flex flex-col items-center">
-                      <input
-                        id="ocr-file-upload"
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handleOcrFileSelect}
-                        className="hidden"
-                      />
-                      <label
-                        htmlFor="ocr-file-upload"
-                        className="w-full bg-primary text-white py-3 rounded-full font-bold text-xs shadow-md hover:bg-primary/95 active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer text-center transition-all"
-                      >
-                        <Camera className="h-4 w-4" />
-                        Snap / Choose Meter Photo
-                      </label>
-                    </div>
+                  {/* Fallback: phone camera app or gallery */}
+                  <div>
+                    <input
+                      id="ocr-file-upload"
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handleOcrFileSelect}
+                      className="hidden"
+                    />
+                    <label
+                      htmlFor="ocr-file-upload"
+                      className={`w-full py-3 rounded-full font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer text-center transition-all active:scale-95 ${
+                        liveCameraError
+                          ? 'bg-primary text-white shadow-md hover:bg-primary/95'
+                          : 'border border-border-light text-text-secondary hover:bg-surface'
+                      }`}
+                    >
+                      <Camera className="h-4 w-4" />
+                      {liveCameraError ? 'Take Meter Photo' : 'Use Phone Camera / Gallery Instead'}
+                    </label>
                   </div>
                 </div>
               ) : (
@@ -1150,6 +1141,17 @@ export default function InspectFormPage() {
                     const { uError, vError } = getDynamicErrors();
                     const isAllFailed = modalPh === '' && modalEc === '' && modalTemp === '' && modalHumid === '';
                     const isPartialRead = modalPh === '' || modalEc === '' || modalTemp === '' || modalHumid === '';
+                    if (!ocrScreenFound) {
+                      return (
+                        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-left">
+                          <AlertCircle className="h-4 w-4 shrink-0 text-red-500 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-bold">Meter Screen Not Readable</p>
+                            <p className="text-[10px] leading-relaxed text-red-600/90">{ocrMessage}</p>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <>
                         {uError && (
@@ -1210,32 +1212,34 @@ export default function InspectFormPage() {
                     );
                   })()}
 
-                  {/* Dual Image Visualizer (Original Cropped / Binarized Segment Layout) */}
+                  {/* Photo and what the reader detected on the corrected screen */}
                   <div className="grid grid-cols-2 gap-3.5">
                     <div className="space-y-1">
-                      <p className="text-[9px] font-bold text-text-secondary uppercase text-center">Original Cropped LCD</p>
-                      <div className="border border-border-light rounded-xl h-28 overflow-hidden bg-black flex items-center justify-center">
+                      <p className="text-[9px] font-bold text-text-secondary uppercase text-center">Your Photo</p>
+                      <div className="border border-border-light rounded-xl h-44 overflow-hidden bg-black flex items-center justify-center">
                         {ocrPreviewUrl ? (
-                          <img src={ocrPreviewUrl} alt="Cropped" className="max-w-full max-h-full object-contain" />
+                          <img src={ocrPreviewUrl} alt="Meter photo" className="max-w-full max-h-full object-contain" />
                         ) : (
-                          <div className="flex flex-col items-center justify-center text-white/55">
-                            <Camera className="h-6 w-6" />
-                            <span className="text-[8px] mt-1">YIERYI Meter</span>
-                          </div>
+                          <Camera className="h-6 w-6 text-white/55" />
                         )}
                       </div>
                     </div>
                     <div className="space-y-1">
-                      <p className="text-[9px] font-bold text-text-secondary uppercase text-center">CV Segment Binarization</p>
-                      <div className="border border-border-light rounded-xl h-28 overflow-hidden bg-black flex items-center justify-center">
-                        {ocrBinarizedUrl ? (
-                          <img src={ocrBinarizedUrl} alt="Binarized" className="max-w-full max-h-full object-contain filter invert" />
+                      <p className="text-[9px] font-bold text-text-secondary uppercase text-center">Detected On Screen</p>
+                      <div className="border border-border-light rounded-xl h-44 overflow-hidden bg-black flex items-center justify-center">
+                        {ocrOverlayUrl ? (
+                          <img src={ocrOverlayUrl} alt="Detected readings" className="max-w-full max-h-full object-contain" />
                         ) : (
-                          <div className="text-[8px] text-white/50">Processing...</div>
+                          <div className="text-[9px] text-white/60 px-2 text-center">Screen not found</div>
                         )}
                       </div>
                     </div>
                   </div>
+                  {ocrOverlayUrl && (
+                    <p className="text-[9px] text-text-secondary text-center -mt-2">
+                      Blue = read clearly · Amber = check this value · Red = could not read
+                    </p>
+                  )}
 
                   {/* Readings Input list */}
                   <div className="space-y-3 pt-2 text-left">
@@ -1244,6 +1248,9 @@ export default function InspectFormPage() {
                         <label className="text-[10px] font-bold text-text-secondary uppercase flex items-center justify-between">
                           <span>Soil pH</span>
                           {modalPh === '' && <span className="text-[7.5px] font-bold px-1 bg-red-100 text-red-700 rounded-sm">Unclear</span>}
+                          {modalPh !== '' && ocrConfident && !ocrConfident.ph && (
+                            <span className="text-[7.5px] font-bold px-1 bg-amber-100 text-amber-800 rounded-sm">Check</span>
+                          )}
                         </label>
                         <input
                           type="number"
@@ -1261,6 +1268,9 @@ export default function InspectFormPage() {
                         <label className="text-[10px] font-bold text-text-secondary uppercase flex items-center justify-between">
                           <span>Soil EC (mS/cm)</span>
                           {modalEc === '' && <span className="text-[7.5px] font-bold px-1 bg-red-100 text-red-700 rounded-sm">Unclear</span>}
+                          {modalEc !== '' && ocrConfident && !ocrConfident.ec && (
+                            <span className="text-[7.5px] font-bold px-1 bg-amber-100 text-amber-800 rounded-sm">Check</span>
+                          )}
                         </label>
                         <input
                           type="number"
@@ -1280,6 +1290,9 @@ export default function InspectFormPage() {
                         <label className="text-[10px] font-bold text-text-secondary uppercase flex items-center justify-between">
                           <span>Temp (°C)</span>
                           {modalTemp === '' && <span className="text-[7.5px] font-bold px-1 bg-red-100 text-red-700 rounded-sm">Unclear</span>}
+                          {modalTemp !== '' && ocrConfident && !ocrConfident.temperature && (
+                            <span className="text-[7.5px] font-bold px-1 bg-amber-100 text-amber-800 rounded-sm">Check</span>
+                          )}
                         </label>
                         <input
                           type="number"
@@ -1297,6 +1310,9 @@ export default function InspectFormPage() {
                         <label className="text-[10px] font-bold text-text-secondary uppercase flex items-center justify-between">
                           <span>Humidity (%)</span>
                           {modalHumid === '' && <span className="text-[7.5px] font-bold px-1 bg-red-100 text-red-700 rounded-sm">Unclear</span>}
+                          {modalHumid !== '' && ocrConfident && !ocrConfident.humidity && (
+                            <span className="text-[7.5px] font-bold px-1 bg-amber-100 text-amber-800 rounded-sm">Check</span>
+                          )}
                         </label>
                         <input
                           type="number"
